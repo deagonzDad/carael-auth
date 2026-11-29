@@ -1,0 +1,40 @@
+#!/bin/sh
+# Runs the CI checks before a push. Enable once per clone:
+#   git config core.hooksPath .githooks
+# Set PYTHON_VERSIONS to test more than the default interpreter, for example:
+#   PYTHON_VERSIONS="3.11 3.12 3.13 3.14" git push
+set -eu
+
+cd "$(git rev-parse --show-toplevel)"
+
+if [ -n "$(git status --porcelain)" ]; then
+    echo "pre-push: warning: uncommitted changes are included in these checks" >&2
+    echo "pre-push: but will not be pushed." >&2
+fi
+
+build_dir=$(mktemp -d)
+trap 'rm -rf "$build_dir"' EXIT
+
+run() {
+    echo "pre-push: $*"
+    "$@"
+}
+
+check() {
+    # $@ is empty, or: --python <version>
+    run uv sync --locked "$@"
+    run uv run --locked "$@" pytest
+    run uv run --locked "$@" --with ruff==0.17.6 ruff check .
+    run uv run --locked "$@" ty check
+    run uv build "$@" --out-dir "$build_dir"
+}
+
+if [ -n "${PYTHON_VERSIONS:-}" ]; then
+    for version in $PYTHON_VERSIONS; do
+        check --python "$version"
+    done
+else
+    check
+fi
+
+echo "pre-push: all checks passed"

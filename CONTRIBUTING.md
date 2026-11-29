@@ -12,6 +12,25 @@ uv run ty check
 uv build
 ```
 
+### Run them automatically before each push
+
+Enable the Git hook once per clone:
+
+```bash
+git config core.hooksPath .githooks
+```
+
+`git push` then runs the checks and stops if one fails. The test run includes
+the HTTP end-to-end tests. The hook uses your default Python; to cover every
+version CI tests:
+
+```bash
+PYTHON_VERSIONS="3.11 3.12 3.13 3.14" git push
+```
+
+`git push --no-verify` skips the hook. When you change a check in `ci.yml`,
+change `.githooks/pre-push` too.
+
 ## Commit messages
 
 One commit has one purpose, and the message says what changed:
