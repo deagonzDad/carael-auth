@@ -11,7 +11,9 @@ each service:
 
 ```python
 EmailVerificationService(uow=uow, email_provider=mailer, app_name='Acme')
-PasswordResetService(uow=uow, email_provider=mailer, password_service=pw, app_name='Acme')
+PasswordResetService(
+    uow=uow, email_provider=mailer, password_service=pw, app_name='Acme'
+)
 ```
 
 ## 2. Use your own HTML
@@ -36,9 +38,15 @@ templates = EmailTemplates.from_directory(
     password_reset_subject='Reset your Acme password',
 )
 
-EmailVerificationService(uow=uow, email_provider=mailer, app_name='Acme', templates=templates)
+EmailVerificationService(
+    uow=uow, email_provider=mailer, app_name='Acme', templates=templates
+)
 PasswordResetService(
-    uow=uow, email_provider=mailer, password_service=pw, app_name='Acme', templates=templates
+    uow=uow,
+    email_provider=mailer,
+    password_service=pw,
+    app_name='Acme',
+    templates=templates,
 )
 ```
 

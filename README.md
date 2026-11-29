@@ -38,6 +38,7 @@ There are no web-framework or database dependencies.
 
 ```python
 from volve_auth.application.dtos import UserLoginRequest
+from volve_auth.application.email_verification_service import EmailVerificationService
 from volve_auth.application.jwt_manager import JwtConfig, JWTManager
 from volve_auth.application.request_context import RequestContext
 from volve_auth.application.service import AuthService
@@ -45,24 +46,39 @@ from volve_auth.internal.password_hasher import PasswordService
 from volve_auth.sso.registry import OauthProviderRegistry
 
 auth = AuthService(
-    uow=my_unit_of_work,              # your AuthUnitOfWork
+    uow=my_unit_of_work,  # your AuthUnitOfWork
     password_service=PasswordService(),
     jwt_manager=JWTManager(
-        JwtConfig(secret_key='...', refresh_secret_key='...')
+        # Use two different random secrets of at least 32 characters each, e.g. from
+        # python -c "import secrets; print(secrets.token_urlsafe(48))"
+        JwtConfig(
+            secret_key=my_access_secret,
+            refresh_secret_key=my_refresh_secret,
+        )
     ),
     email_provider=my_email_provider,  # your IEmailProvider
     oauth_registry=OauthProviderRegistry(),
 )
 
 user = await auth.register('ada@example.com', 'correct horse battery')
+
+verification = EmailVerificationService(
+    uow=my_unit_of_work, email_provider=my_email_provider
+)
+await verification.send_code(user.email)
+# `code` is the 6-digit code the user received and typed back
+await verification.verify(user.email, code)
+
 tokens = await auth.login(
     UserLoginRequest(email='ada@example.com', password='correct horse battery'),
     RequestContext(user_agent='my-app/1.0', client_ip='203.0.113.7'),
 )
 ```
 
-Use secrets of at least 32 random bytes for both JWT keys. `login` returns the access token, the refresh token and their lifetimes. Mark
-the account verified before it can sign in (see the email OTP services below).
+A new account is unverified, and `login` refuses it until `verify` accepts the
+code that `send_code` mailed. In a web application these are usually separate
+requests. `login` returns the access token, the refresh token and their
+lifetimes.
 
 ## Bring your own storage
 
@@ -88,11 +104,14 @@ implementation with the shared contracts:
 ```python
 from volve_auth.testing import SessionRepositoryContract
 
-@pytest.fixture
-def sessions(): ...      # your ISessionRepository, on isolated storage
 
 @pytest.fixture
-def user_id(): ...       # a UUID your backend already holds
+def sessions(): ...  # your ISessionRepository, on isolated storage
+
+
+@pytest.fixture
+def user_id(): ...  # a UUID your backend already holds
+
 
 class TestSessions(SessionRepositoryContract):
     pass
@@ -110,8 +129,9 @@ An OAuth provider implements two methods and registers itself by name:
 class MyProvider(IOauthProvider):
     provider_name = 'my-idp'
 
-    def begin(self, state: str) -> str: ...            # consent-screen URL
+    def begin(self, state: str) -> str: ...  # consent-screen URL
     async def complete(self, code: str) -> OAuthIdentity: ...
+
 
 registry.register(MyProvider())
 url = auth.begin_oauth('my-idp', state)
@@ -147,7 +167,7 @@ accounts are linked by email.
 ```python
 from volve_auth.rbac.policy import has_permission
 
-has_permission(user, 'orders:read')   # True for admins and matching grants
+has_permission(user, 'orders:read')  # True for admins and matching grants
 ```
 
 `manage` on a resource covers every action on it. Resources are plain strings;

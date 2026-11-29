@@ -17,7 +17,7 @@ from volve_auth.application.jwt_manager import JwtConfig
 from volve_auth.application.settings import AuthSettings
 from volve_auth.internal.password_hasher import PasswordHashConfig
 
-env = my_loader()   # your .env reader, secrets manager, ... with your own names
+env = my_loader()  # your .env reader, secrets manager, ... with your own names
 
 settings = AuthSettings(
     jwt=JwtConfig(
