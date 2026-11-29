@@ -7,6 +7,31 @@ set -eu
 
 cd "$(git rev-parse --show-toplevel)"
 
+# A pushed version tag must match the version in the commit it points to.
+# Git lists the pushed refs on stdin; there are none when run by hand.
+if [ ! -t 0 ]; then
+    while read -r _ local_sha remote_ref _; do
+        case "$remote_ref" in
+            refs/tags/v*) ;;
+            *) continue ;;
+        esac
+        # An all-zero object name means the tag is being deleted.
+        case "$local_sha" in
+            *[!0]*) ;;
+            *) continue ;;
+        esac
+        tag=${remote_ref#refs/tags/}
+        version=$(git show "$local_sha:pyproject.toml" |
+            sed -n 's/^version = "\(.*\)"$/\1/p')
+        if [ "$tag" != "v$version" ]; then
+            echo "pre-push: tag $tag does not match version $version" >&2
+            echo "pre-push: in pyproject.toml of the tagged commit." >&2
+            exit 1
+        fi
+        echo "pre-push: tag $tag matches pyproject.toml"
+    done
+fi
+
 if [ -n "$(git status --porcelain)" ]; then
     echo "pre-push: warning: uncommitted changes are included in these checks" >&2
     echo "pre-push: but will not be pushed." >&2

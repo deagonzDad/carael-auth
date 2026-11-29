@@ -102,14 +102,22 @@ The example releases `0.1.1`.
    git push origin v0.1.1
    ```
 
-7. Optional: on GitHub, draft a release from the tag and paste in the changelog
-   section.
+7. Do not draft the release by hand. Pushing the tag runs
+   `.github/workflows/release.yml`, which runs the checks and publishes the
+   GitHub release with that version's `CHANGELOG.md` section and the install
+   command. It fails if the tag differs from the version in `pyproject.toml` or
+   the changelog section is missing. To preview the notes before tagging:
+
+   ```bash
+   python3 .github/release_notes.py v0.1.1
+   ```
 
 ## Tag rules
 
 * Never move or reuse a published tag. If a release is broken, release the next
   patch.
-* The tag matches the package version: `v0.1.1` means `version = "0.1.1"`.
+* The tag matches the package version: `v0.1.1` means `version = "0.1.1"`. The
+  push hook and the release workflow both reject a mismatch.
 * Tag only a commit with passing CI. CI runs on `main` and pull requests, not on
   tags.
 
