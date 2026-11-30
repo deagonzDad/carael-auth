@@ -6,6 +6,7 @@ the two services cannot drift on what a valid challenge is.
 """
 
 import secrets
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Protocol
 from urllib.parse import urlencode
@@ -41,15 +42,23 @@ class LinkTokenRepository(Protocol):
     async def delete_by_email(self, email: str) -> bool: ...
 
 
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
 async def issue_challenge(
-    repository: LinkTokenRepository, key: str, lifetime: timedelta
+    repository: LinkTokenRepository,
+    key: str,
+    lifetime: timedelta,
+    *,
+    clock: Callable[[], datetime] = _utc_now,
 ) -> tuple[str, str]:
     """Store a fresh challenge for ``key``; return the plaintext code and link token.
 
     Raises :class:`OtpTooFrequentException` inside the cooldown. The plaintext
     leaves the caller only inside the email.
     """
-    now = datetime.now(UTC)
+    now = clock()
     existing = await repository.find_by_email(key)
     if existing is not None and now - _as_utc(existing.created_at) < (
         OTP_REISSUE_COOLDOWN
@@ -73,14 +82,18 @@ async def issue_challenge(
 
 
 async def consume_code(
-    repository: LinkTokenRepository, key: str, candidate: str
+    repository: LinkTokenRepository,
+    key: str,
+    candidate: str,
+    *,
+    clock: Callable[[], datetime] = _utc_now,
 ) -> bool:
     """Spend the typed code for ``key``; true only for the right, live one."""
     existing = await repository.find_by_email(key)
     if existing is None:
         return False
 
-    if datetime.now(UTC) >= _as_utc(existing.expires_at):
+    if clock() >= _as_utc(existing.expires_at):
         await repository.delete_by_email(key)
         return False
 
@@ -104,7 +117,12 @@ async def consume_code(
     return True
 
 
-async def redeem_link_token(repository: LinkTokenRepository, token: str) -> str | None:
+async def redeem_link_token(
+    repository: LinkTokenRepository,
+    token: str,
+    *,
+    clock: Callable[[], datetime] = _utc_now,
+) -> str | None:
     """The address a live link token belongs to, or None.
 
     Single use and sharing the code's expiry: redeeming deletes the row, so the
@@ -114,7 +132,7 @@ async def redeem_link_token(repository: LinkTokenRepository, token: str) -> str 
     if existing is None:
         return None
     await repository.delete_by_email(existing.email)
-    if datetime.now(UTC) < _as_utc(existing.expires_at):
+    if clock() < _as_utc(existing.expires_at):
         return existing.email
     return None
 

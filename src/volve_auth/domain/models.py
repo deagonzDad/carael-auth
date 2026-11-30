@@ -20,6 +20,7 @@ class PasswordPolicy:
     require_digit: bool = False
     require_special: bool = False
     special_chars: str = '!@#$%^&*()-_=+[]{};:,.<>/?\\|`~'
+    forbid_reuse: bool = False
 
     def validate(self, password: str) -> None:
         if len(password) < self.min_length:

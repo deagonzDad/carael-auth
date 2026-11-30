@@ -55,6 +55,10 @@ from volve_auth.internal.password_hasher import PasswordService
 from .dtos import UserLoginRequest
 
 
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
 @dataclass
 class AuthService:
     """Auth use cases, each reaching its repository through the unit of work.
@@ -107,6 +111,20 @@ class AuthService:
     provision_unknown_identities: bool = True
     #: Clear an unverified password and rotate stamp when OAuth links by email.
     clear_unverified_password_on_link: bool = True
+    #: Require authoritative OAuth email (verified + hosted domain or Gmail) on link.
+    require_authoritative_oauth_email: bool = False
+    #: Clock used for session/token expiry checks and password timestamps.
+    clock: Callable[[], datetime] = _utc_now
+
+    def __post_init__(self) -> None:
+        if (
+            self.preserve_caller_session_on_password_change
+            and not self.session_bound_access_tokens
+        ):
+            raise ValueError(
+                'preserve_caller_session_on_password_change=True requires '
+                'session_bound_access_tokens=True'
+            )
 
     async def register(
         self, email: str, plain_password: str, full_name: str | None = None
@@ -256,7 +274,7 @@ class AuthService:
                     await self._revoke_all_sessions(repository, user_id)
                 error_cls = SessionRevokedException
             else:
-                now = datetime.now(UTC)
+                now = self.clock()
                 abs_minutes = self.jwt_manager.config.absolute_session_minutes
                 origin = db_token.session_started_at or db_token.created_at
                 absolute_deadline = (
@@ -356,6 +374,21 @@ class AuthService:
             ):
                 raise InvalidCredentialsException()
 
+            if (
+                self.password_policy is not None
+                and self.password_policy.forbid_reuse
+                and (
+                    new_password == current_password
+                    or self.password_service.verify_password(
+                        user.password, new_password
+                    )
+                )
+            ):
+                raise AuthBadRequestException(
+                    'New password must be different from the current password',
+                    details={'code': 'PASSWORD_REUSED'},
+                )
+
             resolved_keep_id = (
                 keep_session_id
                 if keep_session_id is not None
@@ -373,7 +406,7 @@ class AuthService:
             await repository.update_password(
                 user_id,
                 self.password_service.hash_password(new_password),
-                changed_at=datetime.now(UTC),
+                changed_at=self.clock(),
             )
             if not self.preserve_caller_session_on_password_change:
                 await repository.rotate_security_stamp(user_id)
@@ -455,7 +488,7 @@ class AuthService:
                     code_hash=hash_exchange_code(exchange_code),
                     user_id=cast(PyUUID, user.id),
                     code_challenge=code_challenge,
-                    expires_at=datetime.now(UTC) + EXCHANGE_CODE_TTL,
+                    expires_at=self.clock() + EXCHANGE_CODE_TTL,
                 )
             )
         return exchange_code
@@ -474,7 +507,7 @@ class AuthService:
             row = await self.uow.exchange_code.consume(hash_exchange_code(code))
             if (
                 row is not None
-                and row.expires_at > datetime.now(UTC)
+                and row.expires_at > self.clock()
                 and verifier_matches(code_verifier, row.code_challenge)
             ):
                 user = await self.uow.auth.find_by_id(row.user_id)
@@ -517,6 +550,14 @@ class AuthService:
                 raise AuthForbiddenException(
                     f'{provider} has not verified this email address',
                     details={'code': 'OAUTH_EMAIL_NOT_VERIFIED'},
+                )
+            if (
+                self.require_authoritative_oauth_email
+                and not identity.email_authoritative
+            ):
+                raise AuthForbiddenException(
+                    f'{provider} is not authoritative for this email domain',
+                    details={'code': 'OAUTH_EMAIL_NOT_AUTHORITATIVE'},
                 )
             user = await repository.find_by_email(email)
             if user and user.id:
@@ -577,9 +618,16 @@ class AuthService:
     async def logout(self, refresh_token: str) -> None:
         try:
             payload = self.jwt_manager.decode_token(refresh_token, is_refresh=True)
-            jti = payload['jti']
+            jti = PyUUID(payload['jti'])
             async with self.uow:
-                await self.uow.auth.revoke_refresh_token_by_jti(PyUUID(jti))
+                if self.stable_session_id:
+                    db_token = await self.uow.auth.find_refresh_token_by_jti(jti)
+                    if db_token is not None:
+                        await self.uow.auth.revoke_session_family(
+                            db_token.user_id, db_token.family_id or db_token.id
+                        )
+                else:
+                    await self.uow.auth.revoke_refresh_token_by_jti(jti)
         except Exception:
             pass
 
@@ -655,14 +703,12 @@ class AuthService:
                 )
 
         user_id = cast(PyUUID, user.id)
-        track_family = (
-            family_id is not None
-            or self.reuse_revocation == 'session_family'
-            or self.stable_session_id
-            or self.session_bound_access_tokens
+        needs_family = (
+            self.reuse_revocation == 'session_family' or self.stable_session_id
         )
-        resolved_family_id = family_id or (uuid4() if track_family else None)
-        if resolved_family_id is not None or abs_minutes is not None:
+        needs_session_metadata = needs_family or abs_minutes is not None
+        resolved_family_id = (family_id or uuid4()) if needs_family else None
+        if needs_session_metadata:
             jti = await repository.create_refresh_token_session(
                 user_id,
                 refresh_expire_at,

@@ -24,3 +24,13 @@ class OAuthIdentity:
     #: token expires. The built-in providers add the lifetime to the current time.
     expires_in: int | None = None
     email_verified: bool = False
+    hosted_domain: str | None = None
+
+    @property
+    def email_authoritative(self) -> bool:
+        if not self.email_verified:
+            return False
+        if self.hosted_domain:
+            return True
+        lowered = self.email.lower()
+        return lowered.endswith('@gmail.com') or lowered.endswith('@googlemail.com')

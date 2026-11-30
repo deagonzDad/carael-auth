@@ -1,6 +1,6 @@
 [project]
 name = "volve-auth"
-version = "0.2.0"
+version = "0.2.1"
 description = "Framework- and ORM-agnostic authentication: sessions, JWT, OTP, SSO and RBAC."
 readme = "README.md"
 license = "MIT"

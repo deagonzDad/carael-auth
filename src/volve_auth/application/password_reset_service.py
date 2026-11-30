@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
@@ -28,6 +29,10 @@ from volve_auth.internal.password_hasher import PasswordService
 PASSWORD_RESET_LIFETIME = timedelta(minutes=10)
 
 
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
 @dataclass
 class PasswordResetService:
     """Lets an account holder choose a new password after proving the mailbox.
@@ -52,6 +57,8 @@ class PasswordResetService:
     password_policy: PasswordPolicy | None = None
     #: Lifetime of issued password-reset codes and link tokens.
     reset_lifetime: timedelta = PASSWORD_RESET_LIFETIME
+    #: Clock used for challenge issuance, expiry checks, and password timestamps.
+    clock: Callable[[], datetime] = _utc_now
 
     async def request(self, email: str) -> None:
         """Mail a reset code to an active account; otherwise do nothing.
@@ -130,7 +137,7 @@ class PasswordResetService:
                 await repository.update_password(
                     user_id,
                     self.password_service.hash_password(new_password),
-                    changed_at=datetime.now(UTC),
+                    changed_at=self.clock(),
                 )
                 await repository.rotate_security_stamp(user_id)
                 await repository.revoke_other_user_tokens(user_id, resolved_keep_id)
@@ -173,7 +180,9 @@ class PasswordResetService:
             self.password_policy.validate(new_password)
         changed = False
         async with self.uow:
-            email = await redeem_link_token(self.uow.password_reset, token)
+            email = await redeem_link_token(
+                self.uow.password_reset, token, clock=self.clock
+            )
             if email is not None:
                 changed = await self._store_password(email, new_password)
 
@@ -192,7 +201,10 @@ class PasswordResetService:
     async def _send_code(self, key: str, recipient: str) -> None:
         async with self.uow:
             code, link_token = await issue_challenge(
-                self.uow.password_reset, key, self.reset_lifetime
+                self.uow.password_reset,
+                key,
+                self.reset_lifetime,
+                clock=self.clock,
             )
 
         templates = self.templates or EmailTemplates.default()
@@ -214,7 +226,7 @@ class PasswordResetService:
         await self.uow.auth.update_password(
             user.id,
             self.password_service.hash_password(new_password),
-            changed_at=datetime.now(UTC),
+            changed_at=self.clock(),
         )
         await self._end_sessions(user.id)
         return True
@@ -224,4 +236,6 @@ class PasswordResetService:
         await self.uow.auth.revoke_all_user_tokens(user_id)
 
     async def _consume(self, key: str, candidate: str) -> bool:
-        return await consume_code(self.uow.password_reset, key, candidate)
+        return await consume_code(
+            self.uow.password_reset, key, candidate, clock=self.clock
+        )

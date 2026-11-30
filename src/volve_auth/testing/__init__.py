@@ -13,6 +13,7 @@ from volve_auth.testing.contracts import (
     EmailOtpRepositoryContract,
     ExchangeCodeRepositoryContract,
     SessionRepositoryContract,
+    UserRepositoryContract,
 )
 from volve_auth.testing.memory_auth import InMemoryAuthRepository
 from volve_auth.testing.memory_otp import (
@@ -42,4 +43,5 @@ __all__ = [
     'StaticOauthProvider',
     'StubScope',
     'StubUnitOfWork',
+    'UserRepositoryContract',
 ]

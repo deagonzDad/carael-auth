@@ -15,6 +15,7 @@ from volve_auth.testing import (
     InMemoryEmailOtpRepository,
     InMemoryExchangeCodeRepository,
     SessionRepositoryContract,
+    UserRepositoryContract,
 )
 
 
@@ -50,7 +51,16 @@ def exchange_codes() -> InMemoryExchangeCodeRepository:
     return InMemoryExchangeCodeRepository()
 
 
+@pytest.fixture
+def users(memory_auth: InMemoryAuthRepository) -> InMemoryAuthRepository:
+    return memory_auth
+
+
 class TestMemorySessions(SessionRepositoryContract):
+    pass
+
+
+class TestMemoryUsers(UserRepositoryContract):
     pass
 
 

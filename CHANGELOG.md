@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.2.1
+
+Opt-in bug fixes and hardening; all defaults preserve `0.1.0` behavior.
+
+* **Session logout & compatibility:** `AuthService.logout` revokes the entire
+  session family when `stable_session_id=True`; `_create_refresh_token_with_session`
+  only passes `family_id` and `session_started_at` when a control that needs
+  them is enabled, preserving compatibility with `0.1.0` repositories.
+* **Password reuse & config validation:** `PasswordPolicy.forbid_reuse` refuses
+  reusing the current password in `AuthService.change_password`
+  (`PASSWORD_REUSED`); `AuthService.__post_init__` validates that
+  `preserve_caller_session_on_password_change=True` requires
+  `session_bound_access_tokens=True`.
+* **Injectable clock:** optional `clock` callable on `AuthService`,
+  `PasswordResetService`, and `link_token_challenge` helpers.
+* **Authoritative OAuth email:** `OAuthIdentity.hosted_domain` (`hd`) and
+  `email_authoritative` property, populated by `GoogleOAuthProvider` and
+  enforced when `AuthService.require_authoritative_oauth_email=True`.
+* **Public exports & repository contracts:** exported `PasswordService`,
+  `PasswordHashConfig`, and `get_password_service` from `volve_auth`, and
+  extended `volve_auth.testing` contracts for `family_id`,
+  `revoke_session_family`, `is_session_active`, and `must_change_password`.
+
 ## 0.2.0
 
 Opt-in session, token, password, sign-in and RBAC controls; all defaults

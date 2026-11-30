@@ -71,6 +71,7 @@ class GoogleOAuthProvider(IOauthProvider):
             email=str(info['email']),
             name=info.get('name'),
             email_verified=info.get('email_verified') is True,
+            hosted_domain=info.get('hd'),
             access_token=access_token,
             refresh_token=token.get('refresh_token'),
             id_token=token.get('id_token'),
@@ -108,5 +109,6 @@ class GoogleOAuthProvider(IOauthProvider):
             email=str(email),
             name=info.get('name'),
             email_verified=verified,
+            hosted_domain=info.get('hd'),
             id_token=id_token,
         )

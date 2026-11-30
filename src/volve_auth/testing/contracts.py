@@ -19,8 +19,9 @@ from volve_auth.application.ports import IEmailOtpRepository, IExchangeCodeRepos
 from volve_auth.application.repositories import (
     IAccountRepository,
     ISessionRepository,
+    IUserRepository,
 )
-from volve_auth.domain.models import EmailOtp, ExchangeCode
+from volve_auth.domain.models import EmailOtp, ExchangeCode, User
 
 HOUR = timedelta(hours=1)
 
@@ -132,6 +133,67 @@ class SessionRepositoryContract:
         )
 
         assert await sessions.find_session_by_client(user_id, 'agent', None) == jti
+
+    async def test_session_family_id_is_persisted_and_revoked_together(
+        self, sessions: ISessionRepository, user_id: UUID
+    ) -> None:
+        fam_a = uuid4()
+        fam_b = uuid4()
+        a1 = await sessions.create_refresh_token_session(
+            user_id, _later(), family_id=fam_a
+        )
+        a2 = await sessions.create_refresh_token_session(
+            user_id, _later(), family_id=fam_a
+        )
+        b1 = await sessions.create_refresh_token_session(
+            user_id, _later(), family_id=fam_b
+        )
+
+        token_a1 = await sessions.find_refresh_token_by_jti(a1)
+        assert token_a1 is not None and token_a1.family_id == fam_a
+
+        await sessions.revoke_session_family(user_id, fam_a)
+
+        revoked_a1 = await sessions.find_refresh_token_by_jti(a1)
+        revoked_a2 = await sessions.find_refresh_token_by_jti(a2)
+        live_b1 = await sessions.find_refresh_token_by_jti(b1)
+        assert revoked_a1 is not None and revoked_a1.revoked_at is not None
+        assert revoked_a2 is not None and revoked_a2.revoked_at is not None
+        assert live_b1 is not None and live_b1.revoked_at is None
+
+    async def test_is_session_active_tracks_jti_and_family_revocation(
+        self, sessions: ISessionRepository, user_id: UUID
+    ) -> None:
+        fam = uuid4()
+        jti = await sessions.create_refresh_token_session(
+            user_id, _later(), family_id=fam
+        )
+
+        assert await sessions.is_session_active(user_id, jti) is True
+        assert await sessions.is_session_active(user_id, fam) is True
+
+        await sessions.revoke_session_family(user_id, fam)
+
+        assert await sessions.is_session_active(user_id, jti) is False
+        assert await sessions.is_session_active(user_id, fam) is False
+
+
+class UserRepositoryContract:
+    async def test_must_change_password_flag_round_trips(
+        self, users: IUserRepository
+    ) -> None:
+        saved = await users.save(
+            User(
+                email='rotate@example.test',
+                password='hash',
+                must_change_password=True,
+            )
+        )
+        assert saved.id is not None
+
+        found = await users.find_by_id(saved.id)
+        assert found is not None
+        assert found.must_change_password is True
 
 
 class AccountRepositoryContract:
