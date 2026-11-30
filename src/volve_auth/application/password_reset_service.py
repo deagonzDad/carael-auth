@@ -21,6 +21,7 @@ from volve_auth.domain.exceptions import (
     InvalidOtpException,
     OtpTooFrequentException,
 )
+from volve_auth.domain.models import PasswordPolicy
 from volve_auth.internal.password_hasher import PasswordService
 
 #: Shorter than a verification code: a reset hands over the account.
@@ -47,6 +48,10 @@ class PasswordResetService:
     reset_url: str | None = None
     #: Email markup and subjects; the neutral packaged default when ``None``.
     templates: EmailTemplates | None = None
+    #: Optional password complexity policy enforced on reset / set-password.
+    password_policy: PasswordPolicy | None = None
+    #: Lifetime of issued password-reset codes and link tokens.
+    reset_lifetime: timedelta = PASSWORD_RESET_LIFETIME
 
     async def request(self, email: str) -> None:
         """Mail a reset code to an active account; otherwise do nothing.
@@ -89,6 +94,8 @@ class PasswordResetService:
         new_password: str,
         user_agent: str | None,
         device_id: str | None = None,
+        *,
+        keep_session_id: UUID | None = None,
     ) -> None:
         """Set or replace a signed-in account's password using the mailed code.
 
@@ -100,6 +107,8 @@ class PasswordResetService:
         raise :class:`InvalidOtpException`, after the scope commits so the spent
         attempt is recorded.
         """
+        if self.password_policy is not None:
+            self.password_policy.validate(new_password)
         changed = False
         unknown_client = False
         async with self.uow:
@@ -108,10 +117,14 @@ class PasswordResetService:
             if user is None or user.id is None or not user.is_active:
                 raise AuthUnauthorizedException('User identity is not initialized')
 
-            keep_session_id = await repository.find_session_by_client(
-                user_id, user_agent, device_id
+            resolved_keep_id = (
+                keep_session_id
+                if keep_session_id is not None
+                else await repository.find_session_by_client(
+                    user_id, user_agent, device_id
+                )
             )
-            if keep_session_id is None:
+            if resolved_keep_id is None:
                 unknown_client = True
             elif await self._consume(normalize_email(user.email), candidate):
                 await repository.update_password(
@@ -120,7 +133,7 @@ class PasswordResetService:
                     changed_at=datetime.now(UTC),
                 )
                 await repository.rotate_security_stamp(user_id)
-                await repository.revoke_other_user_tokens(user_id, keep_session_id)
+                await repository.revoke_other_user_tokens(user_id, resolved_keep_id)
                 changed = True
 
         if unknown_client:
@@ -139,6 +152,8 @@ class PasswordResetService:
         raised after the unit of work commits so a spent attempt, or the row an
         expired or exhausted code leaves behind, is still recorded.
         """
+        if self.password_policy is not None:
+            self.password_policy.validate(new_password)
         key = normalize_email(email)
         changed = False
         async with self.uow:
@@ -154,6 +169,8 @@ class PasswordResetService:
         Single use and sharing the code's expiry: redeeming deletes the row, so
         the typed code dies with it, and the reverse.
         """
+        if self.password_policy is not None:
+            self.password_policy.validate(new_password)
         changed = False
         async with self.uow:
             email = await redeem_link_token(self.uow.password_reset, token)
@@ -175,7 +192,7 @@ class PasswordResetService:
     async def _send_code(self, key: str, recipient: str) -> None:
         async with self.uow:
             code, link_token = await issue_challenge(
-                self.uow.password_reset, key, PASSWORD_RESET_LIFETIME
+                self.uow.password_reset, key, self.reset_lifetime
             )
 
         templates = self.templates or EmailTemplates.default()
@@ -186,7 +203,7 @@ class PasswordResetService:
                 code,
                 app_name=self.app_name,
                 link=link_with_token(self.reset_url, link_token),
-                minutes=int(PASSWORD_RESET_LIFETIME.total_seconds() // 60),
+                minutes=max(1, int(self.reset_lifetime.total_seconds() // 60)),
             ),
         )
 

@@ -1,7 +1,8 @@
 import hmac
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import NoReturn, cast
+from typing import Literal, NoReturn, cast
 from uuid import UUID as PyUUID
 from uuid import uuid4
 
@@ -32,13 +33,20 @@ from volve_auth.domain.exceptions import (
     AuthUnauthorizedException,
     EmailNotVerifiedException,
     InvalidCredentialsException,
+    InvalidRefreshTokenException,
     InvalidTokenException,
     PasswordNotSetException,
+    SessionExpiredException,
+    SessionFingerprintMismatchException,
+    SessionNotFoundException,
+    SessionRevokedException,
+    SessionUserInactiveException,
     UserAlreadyExistsException,
 )
 from volve_auth.domain.models import (
     DeviceSession,
     ExchangeCode,
+    PasswordPolicy,
     ProviderName,
     User,
 )
@@ -71,10 +79,40 @@ class AuthService:
     #: caller the address exists and is SSO-only; set this to False to answer
     #: with the same generic error as a wrong password instead.
     reveal_passwordless_accounts: bool = True
+    #: Scope of revocation when a rotated refresh token is replayed.
+    reuse_revocation: Literal['all_sessions', 'session_family'] = 'all_sessions'
+    #: Keep a stable session identifier (``family_id``) across token rotations.
+    stable_session_id: bool = False
+    #: Bind issued access tokens to their refresh session via the ``sid`` claim.
+    session_bound_access_tokens: bool = False
+    #: Raise specific ``InvalidTokenException`` subclasses on refresh failures.
+    detailed_session_errors: bool = False
+    #: Revoke all user sessions if refresh is attempted for an inactive user.
+    revoke_on_blocked_user: bool = False
+    #: How refresh handles a client fingerprint mismatch.
+    fingerprint_policy: Literal['revoke', 'refuse', 'ignore'] = 'revoke'
+    #: Refuse ``start_session`` when ``user.is_active`` is False.
+    start_session_requires_active: bool = False
+    #: Optional password complexity policy enforced on register & change_password.
+    password_policy: PasswordPolicy | None = None
+    #: Keep the caller's own access token valid across ``change_password``.
+    preserve_caller_session_on_password_change: bool = False
+    #: Optional custom lookup for ``login`` (e.g. username or phone instead of email).
+    identifier_lookup: (
+        Callable[[IAuthRepository, str], Awaitable[User | None]] | None
+    ) = None
+    #: Require ``user.is_email_verified`` during password login.
+    require_verified_email: bool = True
+    #: Auto-provision a new local user on first OAuth sign-in when email is unknown.
+    provision_unknown_identities: bool = True
+    #: Clear an unverified password and rotate stamp when OAuth links by email.
+    clear_unverified_password_on_link: bool = True
 
     async def register(
         self, email: str, plain_password: str, full_name: str | None = None
     ) -> User:
+        if self.password_policy is not None:
+            self.password_policy.validate(plain_password)
         normalized_email = normalize_email(email)
         async with self.uow:
             repository = self.uow.auth
@@ -98,10 +136,13 @@ class AuthService:
         user_login: UserLoginRequest,
         context: RequestContext,
     ) -> TokenData:
-        normalized_email = normalize_email(user_login.email)
         async with self.uow:
             repository = self.uow.auth
-            user = await repository.find_by_email(normalized_email)
+            if self.identifier_lookup is not None:
+                user = await self.identifier_lookup(repository, user_login.email)
+            else:
+                normalized_email = normalize_email(user_login.email)
+                user = await repository.find_by_email(normalized_email)
             if not user:
                 self.password_service.equalize_timing(user_login.password)
                 raise InvalidCredentialsException()
@@ -126,7 +167,7 @@ class AuthService:
             if not user.is_active:
                 raise AccountDisabledException()
 
-            if not user.is_email_verified:
+            if self.require_verified_email and not user.is_email_verified:
                 raise EmailNotVerifiedException(user.email)
 
             if self.password_service.needs_rehash(user.password):
@@ -148,12 +189,31 @@ class AuthService:
         repository: IAuthRepository,
         user: User,
         context: RequestContext,
+        *,
+        family_id: PyUUID | None = None,
+        session_started_at: datetime | None = None,
+        max_expire_at: datetime | None = None,
     ) -> TokenData:
-        access_token, access_expire_delta = self.create_access_token(
-            user, context.fingerprint
+        (
+            refresh_token,
+            refresh_expire_delta,
+            jti,
+            resolved_family_id,
+        ) = await self._create_refresh_token_with_session(
+            repository,
+            user,
+            context,
+            family_id=family_id,
+            session_started_at=session_started_at,
         )
-        refresh_token, refresh_expire_delta = await self.create_refresh_token(
-            repository, user, context
+        sid: str | None = None
+        if self.session_bound_access_tokens:
+            sid = str(resolved_family_id) if self.stable_session_id else str(jti)
+        access_token, access_expire_delta = self.create_access_token(
+            user,
+            context.fingerprint,
+            sid=sid,
+            max_expire_at=max_expire_at,
         )
         return self.create_response_tokens(
             access_token, access_expire_delta, refresh_token, refresh_expire_delta
@@ -169,61 +229,87 @@ class AuthService:
             user_id_str = payload.get('sub')
             jti_str = payload.get('jti')
             if not user_id_str or not jti_str:
-                self._raise_invalid_session()
+                self._session_error(InvalidRefreshTokenException)
             user_id = PyUUID(user_id_str)
             jti = PyUUID(jti_str)
+        except InvalidTokenException:
+            raise
         except Exception as e:
-            self._raise_invalid_session(e)
+            self._session_error(InvalidRefreshTokenException, e)
 
+        error_cls: type[InvalidTokenException] = InvalidTokenException
         async with self.uow:
             repository = self.uow.auth
             db_token = await repository.find_refresh_token_by_jti(jti)
             if not db_token:
-                self._raise_invalid_session()
-
-            if db_token.revoked_at:
-                # A rotated token is being replayed, so the family is treated
-                # as stolen and every session of the account ends. Inlined
-                # rather than calling `revoke_all_sessions`, which opens its
-                # own scope: nesting one unit of work inside another would
-                # release the session the outer scope is still using. The
-                # refusal is raised after the scope commits; raised from
-                # inside it, the scope would roll the revocation back.
-                await self._revoke_all_sessions(repository, user_id)
-            elif db_token.expires_at < datetime.now(UTC):
-                self._raise_invalid_session()
-            elif hmac.compare_digest(str(payload.get('ftp', '')), context.fingerprint):
-                user = await repository.find_by_id(user_id)
-                if not user or not user.is_active:
-                    self._raise_invalid_session()
-
-                if await repository.revoke_refresh_token_by_jti(jti):
-                    access_token, access_expire_delta = self.create_access_token(
-                        user, context.fingerprint
+                error_cls = SessionNotFoundException
+            elif db_token.revoked_at:
+                # A rotated token is being replayed, so the family (or every
+                # session of the account) ends. Inlined rather than calling
+                # `revoke_all_sessions`, which opens its own scope. The refusal
+                # is raised after the scope commits so the revocation sticks.
+                if self.reuse_revocation == 'session_family':
+                    await repository.revoke_session_family(
+                        user_id, db_token.family_id or db_token.id
                     )
-                    (
-                        refresh_token,
-                        refresh_expire_delta,
-                    ) = await self.create_refresh_token(repository, user, context)
-                    return self.create_response_tokens(
-                        access_token,
-                        access_expire_delta,
-                        refresh_token,
-                        refresh_expire_delta,
-                    )
-
-                # Another request revoked this token between the read above and
-                # now, so it was used twice: treat it as a replay, like a token
-                # that was already revoked when it arrived.
-                await self._revoke_all_sessions(repository, user_id)
+                else:
+                    await self._revoke_all_sessions(repository, user_id)
+                error_cls = SessionRevokedException
             else:
-                # The token is being presented by a client other than the one
-                # it was issued to. Its session is ended here and the refusal
-                # is raised once the scope has committed, so the revocation
-                # sticks.
-                await repository.revoke_refresh_token_by_jti(jti)
+                now = datetime.now(UTC)
+                abs_minutes = self.jwt_manager.config.absolute_session_minutes
+                origin = db_token.session_started_at or db_token.created_at
+                absolute_deadline = (
+                    origin + timedelta(minutes=abs_minutes)
+                    if abs_minutes is not None
+                    else None
+                )
+                if db_token.expires_at < now or (
+                    absolute_deadline is not None and now >= absolute_deadline
+                ):
+                    error_cls = SessionExpiredException
+                elif (
+                    self.fingerprint_policy == 'ignore'
+                    or hmac.compare_digest(
+                        str(payload.get('ftp', '')), context.fingerprint
+                    )
+                ):
+                    user = await repository.find_by_id(user_id)
+                    if not user or not user.is_active:
+                        if (
+                            user is not None
+                            and not user.is_active
+                            and self.revoke_on_blocked_user
+                        ):
+                            await self._revoke_all_sessions(repository, user_id)
+                        error_cls = SessionUserInactiveException
+                    elif await repository.revoke_refresh_token_by_jti(jti):
+                        return await self._issue_tokens(
+                            repository,
+                            user,
+                            context,
+                            family_id=db_token.family_id or db_token.id,
+                            session_started_at=origin,
+                            max_expire_at=absolute_deadline,
+                        )
+                    else:
+                        # Another request revoked this token between the read
+                        # above and now: treat it as a replay.
+                        if self.reuse_revocation == 'session_family':
+                            await repository.revoke_session_family(
+                                user_id, db_token.family_id or db_token.id
+                            )
+                        else:
+                            await self._revoke_all_sessions(repository, user_id)
+                        error_cls = SessionRevokedException
+                else:
+                    # The token is being presented by a client other than the
+                    # one it was issued to.
+                    if self.fingerprint_policy == 'revoke':
+                        await repository.revoke_refresh_token_by_jti(jti)
+                    error_cls = SessionFingerprintMismatchException
 
-        self._raise_invalid_session()
+        self._session_error(error_cls)
 
     async def revoke_all_sessions(self, user_id: PyUUID) -> None:
         """Invalidates all tokens for a user by changing their security stamp."""
@@ -235,31 +321,25 @@ class AuthService:
         user_id: PyUUID,
         current_password: str,
         new_password: str,
-        user_agent: str | None,
+        user_agent: str | None = None,
         device_id: str | None = None,
+        *,
+        keep_session_id: PyUUID | None = None,
     ) -> None:
         """Replace a signed-in account's password and end its other sessions.
 
         Both halves of the teardown happen: the security stamp is rotated,
         which invalidates every outstanding access token on every device at
-        once, and every session row but the caller's is revoked. An access
-        token is never checked against a session row, so the rows alone would
-        leave a token already in a thief's hands working until it expired.
+        once (unless ``preserve_caller_session_on_password_change`` is True),
+        and every session row but the caller's is revoked.
 
-        The caller's own access token dies with the rotation, deliberately.
-        The caller recovers without signing in again: their refresh row
-        survives, and refresh never reads the stamp, so the next refresh mints
-        a fresh pair carrying the new one.
-
-        The caller's session is found from the client it calls with, so a
-        request that carries none cannot say which session to keep. It is
-        refused rather than guessed at: keeping no session would sign the
-        person who asked out, and keeping an arbitrary one would let someone
-        else hold on to the account. A wrong current password and an
-        unresolvable client are both settled before anything is written, so a
-        refused change leaves the old password and the old stamp in place, and
-        a failure in either write rolls both back together.
+        The caller's session is taken from ``keep_session_id`` when provided, or
+        otherwise resolved from the client headers it calls with. A wrong
+        current password, policy violation, and an unresolvable client are all
+        settled before anything is written.
         """
+        if self.password_policy is not None:
+            self.password_policy.validate(new_password)
         async with self.uow:
             repository = self.uow.auth
             user = await repository.find_by_id(user_id)
@@ -276,10 +356,14 @@ class AuthService:
             ):
                 raise InvalidCredentialsException()
 
-            keep_session_id = await repository.find_session_by_client(
-                user_id, user_agent, device_id
+            resolved_keep_id = (
+                keep_session_id
+                if keep_session_id is not None
+                else await repository.find_session_by_client(
+                    user_id, user_agent, device_id
+                )
             )
-            if keep_session_id is None:
+            if resolved_keep_id is None:
                 raise AuthBadRequestException(
                     'This request does not identify a known session of the '
                     'account, so the password was not changed. Send the same '
@@ -291,8 +375,9 @@ class AuthService:
                 self.password_service.hash_password(new_password),
                 changed_at=datetime.now(UTC),
             )
-            await repository.rotate_security_stamp(user_id)
-            await repository.revoke_other_user_tokens(user_id, keep_session_id)
+            if not self.preserve_caller_session_on_password_change:
+                await repository.rotate_security_stamp(user_id)
+            await repository.revoke_other_user_tokens(user_id, resolved_keep_id)
 
     async def _revoke_all_sessions(
         self, repository: IAuthRepository, user_id: PyUUID
@@ -307,16 +392,10 @@ class AuthService:
         context: RequestContext,
     ) -> TokenData:
         """Open a session for a user whose identity was just proven another way."""
+        if self.start_session_requires_active and not user.is_active:
+            raise AccountDisabledException()
         async with self.uow:
-            access_token, access_expire_delta = self.create_access_token(
-                user, context.fingerprint
-            )
-            refresh_token, refresh_expire_delta = await self.create_refresh_token(
-                self.uow.auth, user, context
-            )
-            tokens = self.create_response_tokens(
-                access_token, access_expire_delta, refresh_token, refresh_expire_delta
-            )
+            tokens = await self._issue_tokens(self.uow.auth, user, context)
 
         return await self._with_onboarding(tokens, user)
 
@@ -328,6 +407,8 @@ class AuthService:
         """
         if self.onboarding is not None and user.id is not None:
             tokens['onboarding_required'] = await self.onboarding.is_required(user.id)
+        if user.must_change_password:
+            tokens['must_change_password'] = True
         return tokens
 
     def begin_oauth(self, provider: ProviderName, state: OAuthState) -> str:
@@ -439,7 +520,10 @@ class AuthService:
                 )
             user = await repository.find_by_email(email)
             if user and user.id:
-                if not user.is_email_verified:
+                if (
+                    not user.is_email_verified
+                    and self.clear_unverified_password_on_link
+                ):
                     # Whoever registered this address by password never
                     # proved they own it, and the real owner is signing
                     # in now. Their password must not outlive this link,
@@ -462,6 +546,11 @@ class AuthService:
                     token_type=identity.token_type,
                     scope=identity.scope,
                     id_token=identity.id_token,
+                )
+            elif not self.provision_unknown_identities:
+                raise AuthForbiddenException(
+                    'Account provisioning is disabled',
+                    details={'code': 'PROVISIONING_DISABLED'},
                 )
             else:
                 new_user = User(
@@ -503,13 +592,21 @@ class AuthService:
             return await self.uow.auth.revoke_device_session(user_id, session_id)
 
     def create_access_token(
-        self, user: User, fingerprint: str
+        self,
+        user: User,
+        fingerprint: str,
+        *,
+        sid: str | None = None,
+        max_expire_at: datetime | None = None,
     ) -> tuple[str, timedelta]:
         access_expire_delta, access_expire_at, access_issue_at = (
             self.jwt_manager.get_expired_times()
         )
+        if max_expire_at is not None and max_expire_at < access_expire_at:
+            access_expire_at = max_expire_at
+            access_expire_delta = max(timedelta(0), access_expire_at - access_issue_at)
         access_payload = self.jwt_manager.get_access_payload(
-            user, fingerprint, access_expire_at, access_issue_at
+            user, fingerprint, access_expire_at, access_issue_at, sid=sid
         )
         access_token = self.jwt_manager.create_access_token(
             access_payload,
@@ -523,6 +620,21 @@ class AuthService:
         user: User,
         context: RequestContext,
     ) -> tuple[str, timedelta]:
+        """Issues a refresh token and records its session row."""
+        refresh_token, refresh_expire_delta, _, _ = (
+            await self._create_refresh_token_with_session(repository, user, context)
+        )
+        return refresh_token, refresh_expire_delta
+
+    async def _create_refresh_token_with_session(
+        self,
+        repository: IAuthRepository,
+        user: User,
+        context: RequestContext,
+        *,
+        family_id: PyUUID | None = None,
+        session_started_at: datetime | None = None,
+    ) -> tuple[str, timedelta, PyUUID, PyUUID | None]:
         """Issues a refresh token and records its session row.
 
         Takes the repository rather than reaching for one, because it always
@@ -532,20 +644,48 @@ class AuthService:
         refresh_expire_delta, refresh_expire_at, refresh_issue_at = (
             self.jwt_manager.get_expired_times(is_refresh=True)
         )
+        abs_minutes = self.jwt_manager.config.absolute_session_minutes
+        origin = session_started_at or refresh_issue_at
+        if abs_minutes is not None:
+            absolute_deadline = origin + timedelta(minutes=abs_minutes)
+            if absolute_deadline < refresh_expire_at:
+                refresh_expire_at = absolute_deadline
+                refresh_expire_delta = max(
+                    timedelta(0), refresh_expire_at - refresh_issue_at
+                )
+
         user_id = cast(PyUUID, user.id)
-        jti = await repository.create_refresh_token_session(
-            user_id,
-            refresh_expire_at,
-            user_agent=context.user_agent,
-            forwarded_ip=context.ip,
-            device_id=context.device_id,
+        track_family = (
+            family_id is not None
+            or self.reuse_revocation == 'session_family'
+            or self.stable_session_id
+            or self.session_bound_access_tokens
         )
+        resolved_family_id = family_id or (uuid4() if track_family else None)
+        if resolved_family_id is not None or abs_minutes is not None:
+            jti = await repository.create_refresh_token_session(
+                user_id,
+                refresh_expire_at,
+                user_agent=context.user_agent,
+                forwarded_ip=context.ip,
+                device_id=context.device_id,
+                family_id=resolved_family_id,
+                session_started_at=origin if abs_minutes is not None else None,
+            )
+        else:
+            jti = await repository.create_refresh_token_session(
+                user_id,
+                refresh_expire_at,
+                user_agent=context.user_agent,
+                forwarded_ip=context.ip,
+                device_id=context.device_id,
+            )
 
         refresh_payload = self.jwt_manager.get_refresh_payload(
             user, context.fingerprint, str(jti), refresh_expire_at, refresh_issue_at
         )
         refresh_token = self.jwt_manager.create_refresh_token(refresh_payload)
-        return refresh_token, refresh_expire_delta
+        return refresh_token, refresh_expire_delta, jti, resolved_family_id
 
     def create_response_tokens(
         self,
@@ -561,6 +701,17 @@ class AuthService:
             'expire_in': int(access_expire_delta.total_seconds()),
             'refresh_expire_in': int(refresh_expire_delta.total_seconds()),
         }
+
+    def _session_error(
+        self,
+        exc_cls: type[InvalidTokenException],
+        original_error: Exception | None = None,
+    ) -> NoReturn:
+        if self.detailed_session_errors:
+            if original_error is not None:
+                raise exc_cls() from original_error
+            raise exc_cls()
+        self._raise_invalid_session(original_error)
 
     def _raise_invalid_session(
         self, original_error: Exception | None = None

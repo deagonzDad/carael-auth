@@ -1,10 +1,57 @@
+from collections.abc import Callable, Hashable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
 from uuid import UUID as PyUUID
 from uuid import uuid4
 
+from volve_auth.domain.exceptions import AuthBadRequestException
 from volve_auth.rbac.models import Action, Permission, Resource, Role
+
+
+@dataclass(frozen=True, slots=True)
+class PasswordPolicy:
+    """Configurable password complexity rules for registration, change, and reset."""
+
+    min_length: int = 8
+    max_length: int | None = None
+    require_uppercase: bool = False
+    require_lowercase: bool = False
+    require_digit: bool = False
+    require_special: bool = False
+    special_chars: str = '!@#$%^&*()-_=+[]{};:,.<>/?\\|`~'
+
+    def validate(self, password: str) -> None:
+        if len(password) < self.min_length:
+            raise AuthBadRequestException(
+                f'Password must be at least {self.min_length} characters',
+                details={'code': 'PASSWORD_TOO_SHORT'},
+            )
+        if self.max_length is not None and len(password) > self.max_length:
+            raise AuthBadRequestException(
+                f'Password must be at most {self.max_length} characters',
+                details={'code': 'PASSWORD_TOO_LONG'},
+            )
+        if self.require_uppercase and not any(c.isupper() for c in password):
+            raise AuthBadRequestException(
+                'Password must contain an uppercase letter',
+                details={'code': 'PASSWORD_POLICY_VIOLATION'},
+            )
+        if self.require_lowercase and not any(c.islower() for c in password):
+            raise AuthBadRequestException(
+                'Password must contain a lowercase letter',
+                details={'code': 'PASSWORD_POLICY_VIOLATION'},
+            )
+        if self.require_digit and not any(c.isdigit() for c in password):
+            raise AuthBadRequestException(
+                'Password must contain a digit',
+                details={'code': 'PASSWORD_POLICY_VIOLATION'},
+            )
+        if self.require_special and not any(c in self.special_chars for c in password):
+            raise AuthBadRequestException(
+                'Password must contain a special character',
+                details={'code': 'PASSWORD_POLICY_VIOLATION'},
+            )
 
 
 class OAuthProviderName(StrEnum):
@@ -38,22 +85,53 @@ class User:
     #: Set when a password is chosen or replaced; null for an account that has
     #: never had one, provider-only sign-ins included.
     password_changed_at: datetime | None = field(default=None)
+    must_change_password: bool = field(default=False)
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     updated_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     system_role: Role | None = None
     memberships: list[OrganizationMember] = field(default_factory=list)
     current_organization_id: PyUUID | None = field(default=None)
+    scope_to_current_organization: bool = field(default=False)
+    permission_identity: Callable[[Permission], Hashable] | None = field(default=None)
 
-    @property
-    def active_permissions(self) -> list[Permission]:
-        perms = []
+    def resolve_permissions(
+        self,
+        *,
+        scope_to_current_organization: bool | None = None,
+        permission_identity: Callable[[Permission], Hashable] | None = None,
+    ) -> list[Permission]:
+        """Resolve deduplicated permissions for this user."""
+        scope_org = (
+            self.scope_to_current_organization
+            if scope_to_current_organization is None
+            else scope_to_current_organization
+        )
+        identity_fn = (
+            self.permission_identity
+            if permission_identity is None
+            else permission_identity
+        )
+        perms: list[Permission] = []
         if self.system_role and self.system_role.permissions:
             perms.extend(self.system_role.permissions)
 
         for m in self.memberships:
+            if (
+                scope_org
+                and self.current_organization_id is not None
+                and m.organization_id != self.current_organization_id
+            ):
+                continue
             if m.role and m.role.permissions:
                 perms.extend(m.role.permissions)
-        return list({p.id: p for p in perms}.values())
+
+        if identity_fn is None:
+            return list({p.id: p for p in perms}.values())
+        return list({identity_fn(p): p for p in perms}.values())
+
+    @property
+    def active_permissions(self) -> list[Permission]:
+        return self.resolve_permissions()
 
     @property
     def advertised_permissions(self) -> list[Permission]:
@@ -115,6 +193,7 @@ class DeviceSession:
     user_agent: str | None = field(default=None)
     forwarded_ip: str | None = field(default=None)
     device_id: str | None = field(default=None)
+    family_id: PyUUID | None = field(default=None)
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
 
 
@@ -128,6 +207,8 @@ class RefreshToken:
     revoked_at: datetime | None = None
     user_agent: str | None = None
     forwarded_ip: str | None = None
+    family_id: PyUUID | None = None
+    session_started_at: datetime | None = None
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
 
 

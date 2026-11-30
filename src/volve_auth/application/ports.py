@@ -26,6 +26,8 @@ class TokenData(TypedDict):
     refresh_expire_in: int
     #: Set only on the responses that open a session from credentials.
     onboarding_required: NotRequired[bool]
+    #: Set to True only when the user must change their password.
+    must_change_password: NotRequired[bool]
 
 
 class IOnboardingStatus(Protocol):
@@ -55,6 +57,7 @@ class AccessPayload(BasePayload):
     stamp: str
     # Informational only: authorization always re-reads the user from the DB.
     is_admin: NotRequired[bool]
+    sid: NotRequired[str]
 
 
 class ConsumerAccessPayload(BasePayload):

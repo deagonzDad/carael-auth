@@ -1,5 +1,5 @@
 from abc import ABC, abstractmethod
-from datetime import datetime
+from datetime import UTC, datetime
 from uuid import UUID as PyUUID
 
 from volve_auth.domain.models import (
@@ -78,6 +78,8 @@ class ISessionRepository(ABC):
         user_agent: str | None = None,
         forwarded_ip: str | None = None,
         device_id: str | None = None,
+        family_id: PyUUID | None = None,
+        session_started_at: datetime | None = None,
     ) -> PyUUID:
         """Creates a refresh token session and returns its unique JTI (ID)."""
         pass
@@ -147,6 +149,21 @@ class ISessionRepository(ABC):
         holding it is still the one to keep signed in.
         """
         pass
+
+    async def revoke_session_family(self, user_id: PyUUID, family_id: PyUUID) -> None:
+        """Revoke every live session belonging to ``family_id`` for ``user_id``.
+
+        Backends that do not yet track ``family_id`` fall back to revoking all
+        user tokens.
+        """
+        await self.revoke_all_user_tokens(user_id)
+
+    async def is_session_active(self, user_id: PyUUID, session_id: PyUUID) -> bool:
+        """Return True if ``session_id`` (jti or family_id) has a live session."""
+        token = await self.find_refresh_token_by_jti(session_id)
+        if token is None or token.user_id != user_id:
+            return False
+        return token.revoked_at is None and token.expires_at > datetime.now(UTC)
 
 
 class IAccountRepository(ABC):

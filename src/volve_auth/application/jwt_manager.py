@@ -11,7 +11,11 @@ from volve_auth.application.ports import (
     is_consumer_claims,
 )
 from volve_auth.domain import User
-from volve_auth.domain.exceptions import AuthUnauthorizedException
+from volve_auth.domain.exceptions import (
+    AccessTokenExpiredException,
+    AuthUnauthorizedException,
+    InvalidAccessTokenException,
+)
 
 MIN_SECRET_LENGTH = 32
 _HMAC_ALGORITHMS = frozenset({'HS256', 'HS384', 'HS512'})
@@ -32,6 +36,7 @@ class JwtConfig:
     algorithm: str = 'HS256'
     access_token_minutes: int = 30
     refresh_token_minutes: int = 10080
+    absolute_session_minutes: int | None = None
 
     def __post_init__(self) -> None:
         for name in ('secret_key', 'refresh_secret_key'):
@@ -43,6 +48,11 @@ class JwtConfig:
             raise ValueError('secret_key and refresh_secret_key must differ')
         if self.algorithm not in _HMAC_ALGORITHMS:
             raise ValueError(f'algorithm must be one of {sorted(_HMAC_ALGORITHMS)}')
+        if (
+            self.absolute_session_minutes is not None
+            and self.absolute_session_minutes <= 0
+        ):
+            raise ValueError('absolute_session_minutes must be positive')
 
 
 @dataclass
@@ -107,7 +117,9 @@ class JWTManager:
             raise AuthUnauthorizedException('Not a consumer credential')
         return cast(ConsumerAccessPayload, payload)
 
-    def decode_staff_token(self, token: str) -> AccessPayload:
+    def decode_staff_token(
+        self, token: str, *, detailed: bool = False
+    ) -> AccessPayload:
         """Decode a staff access token, refusing a consumer credential.
 
         The counterpart of :meth:`decode_consumer_token`. The two token kinds
@@ -115,17 +127,20 @@ class JWTManager:
         where a consumer token is turned away before it is looked up as an
         account.
         """
-        payload = self._decode(token)
+        payload = self._decode(token, detailed=detailed)
         if is_consumer_claims(payload):
+            if detailed:
+                raise InvalidAccessTokenException('Not a staff credential')
             raise AuthUnauthorizedException('Not a staff credential')
         return cast(AccessPayload, payload)
 
-    def _decode(self, token: str) -> dict[str, object]:
+    def _decode(self, token: str, *, detailed: bool = False) -> dict[str, object]:
         """Decode an access token, reporting a bad one as an unauthorized one.
 
         Signature, algorithm and expiry are all checked here; a token that
         fails any of them raises the same refusal whatever the cause, so the
-        caller cannot tell them apart from the answer it gets back.
+        caller cannot tell them apart from the answer it gets back unless
+        ``detailed=True`` is requested.
         """
         try:
             return jwt.decode(
@@ -134,7 +149,13 @@ class JWTManager:
                 algorithms=[self.config.algorithm],
                 options={'require': ['exp']},
             )
+        except jwt.ExpiredSignatureError as error:
+            if detailed:
+                raise AccessTokenExpiredException() from error
+            raise AuthUnauthorizedException('Could not validate credentials') from error
         except jwt.PyJWTError as error:
+            if detailed:
+                raise InvalidAccessTokenException() from error
             raise AuthUnauthorizedException('Could not validate credentials') from error
 
     def get_expired_times(
@@ -156,8 +177,9 @@ class JWTManager:
         fingerprint: str,
         access_expire_at: datetime,
         access_issue_at: datetime,
+        sid: str | None = None,
     ) -> AccessPayload:
-        return {
+        payload: AccessPayload = {
             'sub': str(user.id),
             'stamp': user.security_stamp,
             'is_admin': bool(user.is_admin),
@@ -165,6 +187,9 @@ class JWTManager:
             'exp': int(access_expire_at.timestamp()),
             'iat': int(access_issue_at.timestamp()),
         }
+        if sid is not None:
+            payload['sid'] = sid
+        return payload
 
     def get_refresh_payload(
         self,

@@ -26,6 +26,8 @@ class _SessionRow:
     forwarded_ip: str | None
     device_id: str | None
     sequence: int
+    family_id: UUID | None = None
+    session_started_at: datetime | None = None
     created_at: datetime = field(default_factory=_now)
     revoked_at: datetime | None = None
 
@@ -82,6 +84,7 @@ class InMemoryAuthRepository(IAuthRepository):
         user = self.users[user_id]
         user.password = hashed_password
         user.password_changed_at = changed_at
+        user.must_change_password = False
 
     async def update_verification_status(
         self, user_id: UUID, is_verified: bool
@@ -103,15 +106,22 @@ class InMemoryAuthRepository(IAuthRepository):
         user_agent: str | None = None,
         forwarded_ip: str | None = None,
         device_id: str | None = None,
+        family_id: UUID | None = None,
+        session_started_at: datetime | None = None,
     ) -> UUID:
+        now = _now()
+        row_id = uuid4()
         row = _SessionRow(
-            id=uuid4(),
+            id=row_id,
             user_id=user_id,
             expires_at=expires_at,
             user_agent=user_agent,
             forwarded_ip=forwarded_ip,
             device_id=device_id,
             sequence=next(self._sequence),
+            family_id=family_id or row_id,
+            session_started_at=session_started_at or now,
+            created_at=now,
         )
         self._sessions[row.id] = row
         return row.id
@@ -127,6 +137,8 @@ class InMemoryAuthRepository(IAuthRepository):
             revoked_at=row.revoked_at,
             user_agent=row.user_agent,
             forwarded_ip=row.forwarded_ip,
+            family_id=row.family_id,
+            session_started_at=row.session_started_at,
             created_at=row.created_at,
         )
 
@@ -145,8 +157,20 @@ class InMemoryAuthRepository(IAuthRepository):
         self, user_id: UUID, keep_session_id: UUID
     ) -> None:
         for row in self._live(user_id):
-            if row.id != keep_session_id:
+            if row.id != keep_session_id and row.family_id != keep_session_id:
                 row.revoked_at = _now()
+
+    async def revoke_session_family(self, user_id: UUID, family_id: UUID) -> None:
+        for row in self._live(user_id):
+            if row.family_id == family_id or row.id == family_id:
+                row.revoked_at = _now()
+
+    async def is_session_active(self, user_id: UUID, session_id: UUID) -> bool:
+        now = _now()
+        return any(
+            r.expires_at > now and (r.id == session_id or r.family_id == session_id)
+            for r in self._live(user_id)
+        )
 
     async def delete_expired_tokens(self, days: int) -> None:
         now = _now()
@@ -172,6 +196,7 @@ class InMemoryAuthRepository(IAuthRepository):
                 user_agent=r.user_agent,
                 forwarded_ip=r.forwarded_ip,
                 device_id=r.device_id,
+                family_id=r.family_id,
                 created_at=r.created_at,
             )
             for r in rows
@@ -179,10 +204,17 @@ class InMemoryAuthRepository(IAuthRepository):
 
     async def revoke_device_session(self, user_id: UUID, session_id: UUID) -> bool:
         row = self._sessions.get(session_id)
-        if row is None or row.user_id != user_id or row.revoked_at is not None:
-            return False
-        row.revoked_at = _now()
-        return True
+        if row is not None:
+            if row.user_id != user_id or row.revoked_at is not None:
+                return False
+            row.revoked_at = _now()
+            return True
+        revoked = False
+        for candidate in self._live(user_id):
+            if candidate.family_id == session_id:
+                candidate.revoked_at = _now()
+                revoked = True
+        return revoked
 
     async def find_session_by_client(
         self, user_id: UUID, user_agent: str | None, device_id: str | None

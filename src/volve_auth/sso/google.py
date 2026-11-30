@@ -10,6 +10,7 @@ from volve_auth.sso.http import IHttpClient, OAuthProviderError, UrllibHttpClien
 AUTHORIZE_URL = 'https://accounts.google.com/o/oauth2/v2/auth'
 TOKEN_URL = 'https://oauth2.googleapis.com/token'
 USERINFO_URL = 'https://openidconnect.googleapis.com/v1/userinfo'
+TOKENINFO_URL = 'https://oauth2.googleapis.com/tokeninfo'
 
 
 class GoogleOAuthProvider(IOauthProvider):
@@ -76,4 +77,36 @@ class GoogleOAuthProvider(IOauthProvider):
             token_type=token.get('token_type'),
             scope=token.get('scope'),
             expires_in=int(time.time()) + int(lifetime) if lifetime else None,
+        )
+
+    async def verify_id_token(self, id_token: str) -> OAuthIdentity:
+        """Verify a Google OIDC ID token via Google's tokeninfo endpoint."""
+        if not id_token or not id_token.strip():
+            raise OAuthProviderError('Google ID token is empty')
+        query = urlencode({'id_token': id_token})
+        info = await self._http.get_json(f'{TOKENINFO_URL}?{query}', {})
+        if not isinstance(info, dict):
+            raise OAuthProviderError('Google tokeninfo returned invalid response')
+        if info.get('aud') != self._id:
+            raise OAuthProviderError('Google ID token audience mismatch')
+        iss = info.get('iss')
+        if iss is not None and iss not in {
+            'accounts.google.com',
+            'https://accounts.google.com',
+        }:
+            raise OAuthProviderError('Google ID token issuer mismatch')
+        exp = info.get('exp')
+        if exp is not None and int(exp) <= int(time.time()):
+            raise OAuthProviderError('Google ID token expired')
+        sub = info.get('sub')
+        email = info.get('email')
+        if not sub or not email:
+            raise OAuthProviderError('Google ID token missing account id or email')
+        verified = info.get('email_verified') in (True, 'true', 'True')
+        return OAuthIdentity(
+            account_id=str(sub),
+            email=str(email),
+            name=info.get('name'),
+            email_verified=verified,
+            id_token=id_token,
         )

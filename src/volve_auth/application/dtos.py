@@ -11,7 +11,7 @@ class UserRegisterRequest(BaseModel):
 
 class UserLoginRequest(BaseModel):
     email: str
-    password: str = Field(..., min_length=8, max_length=50)
+    password: str
 
 
 class UserResponse(BaseModel):
@@ -20,6 +20,7 @@ class UserResponse(BaseModel):
     is_active: bool
     is_admin: bool
     is_email_verified: bool
+    must_change_password: bool = False
 
     model_config = ConfigDict(from_attributes=True)
 

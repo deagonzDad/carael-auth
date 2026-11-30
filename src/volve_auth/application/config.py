@@ -28,7 +28,9 @@ class AuthConfig:
     """Everything the auth module reads from its host, resolved up front."""
 
     cookie_secure: bool = True
-    cookie_samesite: Literal['lax', 'none'] = 'lax'
+    cookie_samesite: Literal['lax', 'strict', 'none'] = 'lax'
+    cookie_name: str = 'refresh_token'
+    cookie_path: str = '/'
 
     google: GoogleOAuthConfig = GoogleOAuthConfig()
     github: GitHubOAuthConfig = GitHubOAuthConfig()
