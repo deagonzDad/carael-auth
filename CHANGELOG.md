@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.2.0
+
+Opt-in session, token, password, sign-in and RBAC controls; all defaults
+preserve `0.1.0` behavior.
+
+* **Session lifecycle & families:** `family_id` tracking across refresh
+  rotations, `reuse_revocation` (`all_sessions` or `session_family`),
+  `stable_session_id`, `JwtConfig.absolute_session_minutes` cap,
+  `revoke_on_blocked_user`, `fingerprint_policy` (`revoke`, `refuse`, `ignore`),
+  and `start_session_requires_active`.
+* **Access tokens, cookies & CSRF:** `session_bound_access_tokens` (`sid`
+  claim verified against the session row), `detailed_session_errors`
+  (`session_revoked`, `session_reused`, `token_expired`), configurable refresh
+  cookie (`cookie_name`, `cookie_path`, `samesite="strict"`), and a
+  framework-free `require_csrf_header` helper.
+* **Passwords & reset flows:** `PasswordPolicy` enforcement across
+  registration, password change and reset, unconstrained login credentials,
+  `User.must_change_password` flag, `keep_session_id` and caller session
+  preservation on password change, and configurable
+  `PasswordResetService.lifetime`.
+* **Sign-in & Google OAuth:** custom `identifier_lookup`, optional
+  `require_verified_email` gate, `GoogleOAuthProvider.verify_id_token`,
+  `provision_unknown_identities`, and `clear_unverified_password_on_link`.
+* **RBAC & permissions:** custom `permission_matcher`, optional `admin_bypass`,
+  `permission_identity` deduplication key, and `scope_to_current_organization`.
+
 ## 0.1.0
 
 Initial public release.
